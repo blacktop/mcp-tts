@@ -39,6 +39,9 @@ var (
 	// startPlayback launches a playback process. A variable so tests can run
 	// stand-in players.
 	startPlayback = playback.Start
+	// clientLeft is closed when a client ends the session with a signal, which
+	// leaves clips already playing to finish by themselves.
+	clientLeft = make(chan struct{})
 )
 
 // clip is fully synthesized audio ready to be played.
@@ -104,11 +107,15 @@ func detachPlayback(label string, proc *playback.Proc, cleanup func()) {
 		// tool result, so it happens here rather than in the caller.
 		stopSpeaking := beginRexSpeaking(serverCtx)
 		defer stopSpeaking()
-		if err := proc.Wait(serverCtx); err != nil && serverCtx.Err() == nil {
+		err := proc.WaitOrLeave(serverCtx, clientLeft)
+		switch {
+		case errors.Is(err, playback.ErrLeftPlaying):
+			log.Debug("Leaving speech to finish by itself", "label", label, "player", proc.PID())
+		case err != nil && serverCtx.Err() == nil:
 			log.Warn("Playback failed after it started", "label", label, "error", err)
-			return
+		default:
+			log.Debug("Finished speaking", "label", label)
 		}
-		log.Debug("Finished speaking", "label", label)
 	})
 }
 
@@ -129,6 +136,15 @@ func drainPlayback(cancel context.CancelFunc) {
 func stopPlayback(cancel context.CancelFunc) {
 	cancel()
 	waitGroupWithin(&playbackWG, stopAllowance)
+}
+
+// leavePlayback ends the server without cutting off clips that were already
+// reported as playing. Clients end a session with a signal and kill the server
+// moments later, often right after a final announcement. What a request is
+// still waiting for, such as voice_tts, is stopped.
+func leavePlayback(cancel context.CancelFunc) {
+	close(clientLeft)
+	stopPlayback(cancel)
 }
 
 func waitGroupWithin(wg *sync.WaitGroup, limit time.Duration) bool {

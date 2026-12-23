@@ -10,9 +10,11 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
+	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -263,6 +265,79 @@ func TestDetachPlaybackStopsPlayerOnServerShutdown(t *testing.T) {
 	case <-cleaned:
 	case <-time.After(15 * time.Second):
 		t.Fatal("a hung player outlived server shutdown")
+	}
+}
+
+// A client that ends the session with a signal must not cut off speech it was
+// told is playing. The server still has to exit at once: clients kill it moments
+// later.
+func TestLeavePlaybackLetsClipFinish(t *testing.T) {
+	cancel := useTestServer(t)
+	original := clientLeft
+	clientLeft = make(chan struct{})
+	t.Cleanup(func() { clientLeft = original })
+	useStandInPlayers(t, []string{"sleep", "1s"})
+	proc, err := startPlayback(playback.Spec{Label: "test", Budget: time.Minute})
+	require.NoError(t, err)
+	exited := make(chan error, 1)
+	go func() { exited <- proc.Wait(context.Background()) }()
+
+	cleaned := make(chan struct{})
+	detachPlayback("test", proc, func() { close(cleaned) })
+	leavePlayback(cancel)
+	select {
+	case <-cleaned:
+	default:
+		t.Fatal("leavePlayback returned before the clip's temp file was cleaned up")
+	}
+	select {
+	case err := <-exited:
+		t.Fatalf("the server waited for the clip or ended it: %v", err)
+	default:
+	}
+	require.NoError(t, <-exited, "the player must reach the end of the clip")
+}
+
+// A tool call that is still running a process when the server ends must have
+// stopped it by the time the server is free to exit.
+func TestStopPlaybackEndsUnansweredToolCalls(t *testing.T) {
+	cancel := useTestServer(t)
+	useStandInPlayers(t, []string{"hang"})
+	started := make(chan struct{})
+	var callErr error
+	call := endWithServer(func(ctx context.Context, _ string, _ mcp.Request) (mcp.Result, error) {
+		proc, err := startPlayback(playback.Spec{Label: "test", Budget: time.Minute})
+		close(started)
+		if err == nil {
+			err = proc.Wait(ctx)
+		}
+		callErr = err
+		return nil, err
+	})
+	go func() { _, _ = call(context.Background(), "tools/call", nil) }()
+	<-started
+
+	stopPlayback(cancel)
+	require.ErrorIs(t, callErr, context.Canceled, "the server would exit with the process still running")
+}
+
+func TestStopsSpeech(t *testing.T) {
+	for _, tc := range []struct {
+		name                 string
+		sig                  os.Signal
+		terminal, inputEnded bool
+		want                 bool
+	}{
+		{name: "Claude Code interrupts with stdin open", sig: os.Interrupt},
+		{name: "Codex closes stdin and terminates", sig: syscall.SIGTERM, inputEnded: true},
+		{name: "terminate with stdin open", sig: syscall.SIGTERM},
+		{name: "Ctrl-C at a terminal", sig: os.Interrupt, terminal: true, want: true},
+		{name: "terminate a server run by hand", sig: syscall.SIGTERM, terminal: true, want: true},
+		{name: "Ctrl-C on a one-shot pipe", sig: os.Interrupt, inputEnded: true, want: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			require.Equal(t, tc.want, stopsSpeech(tc.sig, tc.terminal, tc.inputEnded))
+		})
 	}
 }
 

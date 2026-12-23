@@ -758,6 +758,7 @@ func TestMCPIntegration_ToolsList(t *testing.T) {
 		require.True(t, ok, "Tool should have name")
 
 		toolNames = append(toolNames, name)
+		requireSpeechAnnotations(t, name, toolMap["annotations"])
 	}
 
 	expectedTools := []string{"elevenlabs_tts", "google_tts", "openai_tts", "tts"}
@@ -770,6 +771,19 @@ func TestMCPIntegration_ToolsList(t *testing.T) {
 	for _, expectedTool := range expectedTools {
 		assert.Contains(t, toolNames, expectedTool, "Should contain tool: %s", expectedTool)
 	}
+}
+
+// requireSpeechAnnotations checks the hints clients decide approval by. Codex
+// refuses a tool in non-interactive runs unless both destructiveHint and
+// openWorldHint are sent as false; only the cloud tools should be asked about.
+func requireSpeechAnnotations(t *testing.T, name string, annotations any) {
+	t.Helper()
+	hints, ok := annotations.(map[string]any)
+	require.True(t, ok, "%s has no annotations", name)
+	cloud := name == "elevenlabs_tts" || name == "google_tts" || name == "openai_tts"
+	assert.Equal(t, false, hints["destructiveHint"], "%s: speech destroys nothing", name)
+	assert.Equal(t, cloud, hints["openWorldHint"], "%s: only cloud tools send text out", name)
+	assert.NotEqual(t, true, hints["idempotentHint"], "%s: a repeated call speaks again", name)
 }
 
 func TestMCPIntegration_VoiceTTSJSONL(t *testing.T) {

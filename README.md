@@ -262,6 +262,21 @@ claude mcp add say \
   -- mcp-tts
 ```
 
+`say_tts` and `voice_tts` need no API key, so `claude mcp add say -- mcp-tts` is enough for local speech.
+
+Claude Code asks before it runs a tool that no rule covers, and `claude -p` refuses it. To let the local tools speak and keep the question for the ones that send text to a provider, add this to `~/.claude/settings.json` or the project's `.claude/settings.json`:
+
+```json
+{
+  "permissions": {
+    "allow": ["mcp__say__say_tts", "mcp__say__voice_tts"],
+    "ask": ["mcp__say__elevenlabs_tts", "mcp__say__google_tts", "mcp__say__openai_tts"]
+  }
+}
+```
+
+`mcp__say__*` covers every tool of the server. The `say` in these names is the name given to `claude mcp add`.
+
 #### [Codex CLI](https://platform.openai.com/docs/guides/mcp)
 
 ```bash
@@ -271,6 +286,25 @@ codex mcp add say \
   --env OPENAI_API_KEY=your_key \
   -- mcp-tts
 ```
+
+Codex runs the local tools without asking. It asks before each cloud tool, because those send text to a provider, and `codex exec` refuses them. To allow one, add it to `~/.codex/config.toml`:
+
+```toml
+[mcp_servers.say.tools.openai_tts]
+approval_mode = "approve"
+```
+
+`voice_tts` answers only after it has finished speaking, and Codex cancels a tool after 60 seconds. For long text, raise the limit by adding one line to the table that `codex mcp add` wrote:
+
+```toml
+[mcp_servers.say]
+command = "mcp-tts"
+tool_timeout_sec = 300 # add this line
+```
+
+#### Protocol versions
+
+Claude Code (checked with 2.1.357) and Codex (checked with 0.180.0) both use MCP 2026-07-28 with this server. Neither needs a feature flag for it. Clients that only know the older `initialize` handshake work as before.
 
 #### [Gemini CLI](https://github.com/google/gemini-cli)
 
@@ -370,7 +404,11 @@ Skills follow the [Agent Skills](https://agentskills.io) open standard and work 
 
 ### Skill from the MCP server
 
-The server also publishes the skill itself through the [MCP Skills extension](https://modelcontextprotocol.io/extensions/skills/overview) (`io.modelcontextprotocol/skills`), serving its files as resources under `skill://speak/`. A client that supports the extension loads the skill from the server, so it always matches the installed server version and needs no separate install. Claude Code supports it from v2.1.331 as a beta, but the feature can still be switched off for an account; when it is on, `/mcp` lists a skill count for the server. Clients without the extension ignore it, so install the skill with one of the methods below for them.
+The server also publishes the skill itself through the [MCP Skills extension](https://modelcontextprotocol.io/extensions/skills/overview) (`io.modelcontextprotocol/skills`), serving its files as resources under `skill://speak/`. A client that supports the extension loads the skill from the server, so it always matches the installed server version and needs no separate install.
+
+Claude Code loads it in interactive sessions from v2.1.353, as `/say:speak`; `/mcp` lists a skill count for the server when it is active. On Team and Enterprise plans an administrator has to [turn it on](https://code.claude.com/docs/en/mcp). Use either this or an installed copy, because with both the skill is listed twice.
+
+`claude -p` and Codex CLI (0.180.0) do not load skills from a server. For them, install the skill with one of the methods below.
 
 ### Install Skill
 

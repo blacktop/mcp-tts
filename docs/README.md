@@ -9,7 +9,7 @@
 - **[Command Injection Testing](../test/README.md#security-testing)** - How to test security features
 
 ## 🛠️ **Implementation**
-- **[Cancellation System](implementation/cancellation.md)** - Complete cancellation feature implementation
+- **[Cancellation and Session End](implementation/cancellation.md)** - What stops speech and what lets it finish
 - **[Architecture Overview](#architecture)** - System design and components
 
 ## 🧪 **Testing**
@@ -20,9 +20,10 @@
 
 ### **Core Components**
 - **`cmd/root.go`** - Main MCP server with the existing TTS tools plus optional Voice registration
-- **`cmd/cancellation_manager.go`** - Request tracking and cancellation system
-- **`cmd/cancellable_wrapper.go`** - Tool wrapper providing cancellation support
-- **`cmd/notification_handler.go`** - MCP cancellation notification processing
+- **`cmd/serve.go`** - Serving over stdio, signals and shutdown
+- **`cmd/playback.go`** - Speech queue and detached playback
+- **`internal/playback`** - Runs and supervises one player process per utterance
+- **`internal/speechlock`** - Lock that keeps separate servers from speaking at once
 
 ### **TTS Tools**
 1. **`say_tts`** - macOS built-in text-to-speech (macOS only)
@@ -32,11 +33,8 @@
 5. **`openai_tts`** - OpenAI TTS API integration
 
 ### **Security Features**
-- ✅ Request ID sanitization and validation
-- ✅ Resource limits (1000 concurrent requests max)
 - ✅ Input validation for all user inputs
 - ✅ Command injection prevention
-- ✅ Memory leak prevention with automatic cleanup
 
 ## 📊 **API Documentation**
 
@@ -55,7 +53,7 @@ export MCP_TTS_VOLUME=0.5               # Playback volume, above 0 and at most 1
 ```
 
 ### **MCP Tools**
-All tools support cancellation via MCP `notifications/cancelled` protocol.
+See [Cancellation and Session End](implementation/cancellation.md) for what cancelling a call does.
 
 #### **say_tts** (macOS only)
 ```json
@@ -129,14 +127,3 @@ All tools support cancellation via MCP `notifications/cancelled` protocol.
 - [ ] Configure resource limits
 - [ ] Monitor for security warnings
 - [ ] Use process supervisor (systemd/docker)
-
-### **Performance**
-- **Memory**: Bounded usage with 1000 request limit
-- **Cancellation**: Immediate with context cancellation
-- **Cleanup**: Automatic 30-minute timeout
-- **Throughput**: Concurrent request processing
-
----
-
-**Generated**: January 2025  
-**Last Updated**: Security review and cancellation implementation complete

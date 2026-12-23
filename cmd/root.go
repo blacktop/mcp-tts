@@ -25,7 +25,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"io/fs"
@@ -36,7 +35,6 @@ import (
 	"sync"
 
 	"github.com/blacktop/mcp-tts/internal/playback"
-	"github.com/caarlos0/ctrlc"
 	"github.com/charmbracelet/lipgloss"
 	"github.com/charmbracelet/log"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -61,7 +59,7 @@ var (
 	// playback runs under this context so a cancelled tool request (client
 	// timeout or end-of-turn teardown) cannot truncate in-flight speech.
 	serverCtx context.Context
-	// playbackWG tracks in-flight background playback so a clean shutdown
+	// playbackWG tracks in-flight tool calls and playback so a clean shutdown
 	// (stdin EOF / client disconnect) can wait for it to finish instead of
 	// cutting off detached audio — e.g. a one-shot `cat msgs.jsonl | mcp-tts`
 	// or a final notification right before the session ends.
@@ -487,11 +485,7 @@ Designed to be used with the MCP (Model Context Protocol).`,
 				Description: "Speaks the provided text out loud using the macOS text-to-speech engine",
 				InputSchema: buildSayTTSSchema(),
 				Icons:       []mcp.Icon{appleIcon},
-				Annotations: &mcp.ToolAnnotations{
-					Title:          "macOS Text-to-Speech",
-					ReadOnlyHint:   false, // Produces audio output
-					IdempotentHint: true,  // Same text = same speech
-				},
+				Annotations: speechAnnotations("macOS Text-to-Speech", false),
 			}
 
 			// Add the say tool handler
@@ -572,11 +566,7 @@ Designed to be used with the MCP (Model Context Protocol).`,
 			Description: "Uses the ElevenLabs API to generate speech from text",
 			InputSchema: buildElevenLabsTTSSchema(),
 			Icons:       []mcp.Icon{elevenLabsIcon},
-			Annotations: &mcp.ToolAnnotations{
-				Title:          "ElevenLabs Text-to-Speech",
-				ReadOnlyHint:   false,
-				IdempotentHint: true,
-			},
+			Annotations: speechAnnotations("ElevenLabs Text-to-Speech", true),
 		}
 
 		mcp.AddTool(s, elevenLabsTool, func(ctx context.Context, _ *mcp.CallToolRequest, input ElevenLabsTTSParams) (*mcp.CallToolResult, any, error) {
@@ -682,11 +672,7 @@ Designed to be used with the MCP (Model Context Protocol).`,
 			Description: "Uses Google's dedicated Text-to-Speech API with Gemini TTS models",
 			InputSchema: buildGoogleTTSSchema(),
 			Icons:       []mcp.Icon{googleIcon},
-			Annotations: &mcp.ToolAnnotations{
-				Title:          "Google Gemini Text-to-Speech",
-				ReadOnlyHint:   false,
-				IdempotentHint: true,
-			},
+			Annotations: speechAnnotations("Google Gemini Text-to-Speech", true),
 		}
 
 		mcp.AddTool(s, googleTTSTool, func(ctx context.Context, req *mcp.CallToolRequest, input GoogleTTSParams) (*mcp.CallToolResult, any, error) {
@@ -809,11 +795,7 @@ Designed to be used with the MCP (Model Context Protocol).`,
 			Description: "Uses OpenAI's Text-to-Speech API to generate speech from text",
 			InputSchema: buildOpenAITTSSchema(),
 			Icons:       []mcp.Icon{openaiIcon},
-			Annotations: &mcp.ToolAnnotations{
-				Title:          "OpenAI Text-to-Speech",
-				ReadOnlyHint:   false,
-				IdempotentHint: true,
-			},
+			Annotations: speechAnnotations("OpenAI Text-to-Speech", true),
 		}
 
 		mcp.AddTool(s, openaiTTSTool, func(ctx context.Context, req *mcp.CallToolRequest, input OpenAITTSParams) (*mcp.CallToolResult, any, error) {
@@ -917,11 +899,7 @@ Designed to be used with the MCP (Model Context Protocol).`,
 			Description: "Selects a TTS provider and voice settings interactively, " +
 				"then returns a recommendation to call the chosen provider tool.",
 			InputSchema: buildTTSSchema(),
-			Annotations: &mcp.ToolAnnotations{
-				Title:          "Interactive Text-to-Speech",
-				ReadOnlyHint:   false,
-				IdempotentHint: false,
-			},
+			Annotations: speechAnnotations("Interactive Text-to-Speech", false),
 		}
 		mcp.AddTool(s, ttsTool, func(
 			ctx context.Context,
@@ -938,34 +916,7 @@ Designed to be used with the MCP (Model Context Protocol).`,
 		})
 
 		log.Info("Starting MCP server", "name", "mcp-tts", "version", Version)
-		// Start the server using stdin/stdout. serverCtx (created above) is
-		// cancelled on shutdown, which also stops any in-flight background
-		// playback.
-		if err := ctrlc.Default.Run(serverCtx, func() error {
-			runErr := s.Run(serverCtx, &mcp.StdioTransport{})
-			// Transport closed (one-shot pipe or client disconnect): let any
-			// detached playback finish before exiting so audio isn't cut off.
-			// Each playback is bounded by its own budget, so this wait ends.
-			log.Debug("Transport closed; waiting for in-flight playback")
-			drainPlayback(serverCancel)
-			// A closed stdio transport (EOF) is the normal end of a session,
-			// not a failure — only surface genuine serve errors.
-			if runErr != nil && !errors.Is(runErr, io.EOF) {
-				return fmt.Errorf("failed to serve MCP: %v", runErr)
-			}
-			return nil
-		}); err != nil {
-			if errors.As(err, &ctrlc.ErrorCtrlC{}) {
-				log.Warn("Exiting...")
-				// Players run in their own process groups and do not see the
-				// terminal's interrupt, so end them before exiting.
-				stopPlayback(serverCancel)
-				os.Exit(0)
-			} else {
-				return fmt.Errorf("failed while serving MCP: %v", err)
-			}
-		}
-		return nil
+		return serve(s, serverCancel)
 	},
 }
 

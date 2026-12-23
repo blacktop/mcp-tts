@@ -3,6 +3,8 @@ package cmd
 import (
 	"encoding/json"
 	"fmt"
+
+	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
 // Custom schema builders that create LM Studio-compatible schemas
@@ -129,4 +131,19 @@ func buildOpenAITTSSchema() json.RawMessage {
 		panic(fmt.Sprintf("failed to marshal openai_tts schema: %v", err))
 	}
 	return data
+}
+
+// speechAnnotations describes one of the speech tools. Clients assume the worst of a
+// hint that is left out, so each one that is not the worst case is stated:
+//   - Speech destroys nothing.
+//   - Only the cloud tools reach outside this machine; they send the text to a
+//     provider, and clients such as Codex ask before running them.
+//   - Calling again with the same text speaks, and may bill, again, so the
+//     tools are not marked idempotent.
+func speechAnnotations(title string, sendsTextToCloud bool) *mcp.ToolAnnotations {
+	return &mcp.ToolAnnotations{
+		Title:           title,
+		DestructiveHint: new(false),
+		OpenWorldHint:   new(sendsTextToCloud),
+	}
 }

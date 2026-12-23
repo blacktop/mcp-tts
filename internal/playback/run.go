@@ -19,6 +19,9 @@ import (
 // ErrBudgetExceeded reports a player that was stopped for running too long.
 var ErrBudgetExceeded = errors.New("playback exceeded its time budget")
 
+// ErrLeftPlaying reports a player that was left running without supervision.
+var ErrLeftPlaying = errors.New("player left running")
+
 // Timing of the stop sequence. Variables so tests can shorten them.
 var (
 	// diagnosticWindow is how long a diagnostic may observe an overrunning
@@ -149,13 +152,27 @@ func (p *Proc) PID() int { return p.child.pid() }
 // Wait blocks until the player exits. It stops the player when ctx is done or
 // when the budget, measured from the start of playback, runs out. Wait always
 // returns within a bounded time after either event.
-func (p *Proc) Wait(ctx context.Context) error {
+func (p *Proc) Wait(ctx context.Context) error { return p.WaitOrLeave(ctx, nil) }
+
+// WaitOrLeave is Wait for a player that may outlive this process. Once leave is
+// closed it returns ErrLeftPlaying without touching the player, even if ctx is
+// done as well. On Unix such a player finishes by itself and keeps the speech
+// lock until then, with no budget to bound it. On Windows it ends together with
+// this process.
+func (p *Proc) WaitOrLeave(ctx context.Context, leave <-chan struct{}) error {
 	budget := time.NewTimer(time.Until(p.started.Add(p.spec.Budget)))
 	defer budget.Stop()
 	select {
 	case <-p.done:
 		return p.exitError()
+	case <-leave:
+		return ErrLeftPlaying
 	case <-ctx.Done():
+		select {
+		case <-leave:
+			return ErrLeftPlaying
+		default:
+		}
 		if !p.stop(0) {
 			return fmt.Errorf("%w; %s (pid %d) could not be killed", ctx.Err(), p.name(), p.PID())
 		}

@@ -3,18 +3,17 @@ module github.com/blacktop/mcp-tts
 go 1.27
 
 require (
-	github.com/caarlos0/ctrlc v1.2.0
 	github.com/charmbracelet/lipgloss v1.1.1
 	github.com/charmbracelet/log v1.0.1
-	github.com/coder/websocket v1.8.16
+	github.com/coder/websocket v1.8.17
 	github.com/gopxl/beep/v2 v2.1.1
 	github.com/modelcontextprotocol/go-sdk v1.9.1
 	github.com/openai/openai-go/v3 v3.111.0
 	github.com/spf13/cobra v1.10.2
 	github.com/stretchr/testify v1.12.1
 	go.yaml.in/yaml/v3 v3.0.6
-	golang.org/x/sys v0.50.0
-	google.golang.org/genai v1.80.0
+	golang.org/x/sys v0.51.0
+	google.golang.org/genai v1.85.0
 )
 
 require (

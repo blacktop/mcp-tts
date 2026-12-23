@@ -125,6 +125,22 @@ func TestCancelStopsPlayerWithoutDiagnostic(t *testing.T) {
 	}
 }
 
+func TestLeavingWinsOverCancellation(t *testing.T) {
+	proc := mustStart(t, helperSpec("hang"))
+	leave := make(chan struct{})
+	close(leave)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	for range 50 { // both are ready, so a plain select would pick at random
+		if err := proc.WaitOrLeave(ctx, leave); !errors.Is(err, ErrLeftPlaying) {
+			t.Fatalf("WaitOrLeave = %v, want ErrLeftPlaying", err)
+		}
+	}
+	if !processAlive(proc.PID()) {
+		t.Fatal("the player was ended instead of left running")
+	}
+}
+
 func TestStartSurfacesFailureInsideStartupWindow(t *testing.T) {
 	spec := helperSpec("fail", "2", "cannot open file")
 	spec.StartupWindow = 5 * time.Second

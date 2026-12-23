@@ -118,11 +118,7 @@ func registerVoiceTTSTool(server *mcp.Server) {
 			"Model startup takes several seconds, so prefer it for summaries and announcements rather than time-critical alerts. " +
 			"Playback is direct; server audio-file saving is unavailable.",
 		InputSchema: buildVoiceTTSSchema(),
-		Annotations: &mcp.ToolAnnotations{
-			Title:          "Voice Local Text-to-Speech",
-			ReadOnlyHint:   false,
-			IdempotentHint: false,
-		},
+		Annotations: speechAnnotations("Voice Local Text-to-Speech", false),
 	}
 
 	// Checked on first use rather than at startup, since voice_tts may never run.
