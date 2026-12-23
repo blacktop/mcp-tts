@@ -1,0 +1,2 @@
+# The skill files are embedded and served as they are, so Windows must not check them out as CRLF.
+skill/** text eol=lf
