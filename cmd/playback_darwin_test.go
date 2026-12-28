@@ -185,3 +185,166 @@ func TestPlayPCMBudgetsFromSampleCount(t *testing.T) {
 	playbackWG.Wait()
 	assert.Equal(t, playback.BudgetForDuration(4*time.Second), players.started()[0].Budget)
 }
+
+func TestVoiceTurnWaitsForFallbackAfplay(t *testing.T) {
+	path := useTurnPlayer(t)
+	players := useStandInPlayers(t, []string{"echo-stdin"}, []string{"hang"}, []string{"ok"})
+	stop := useTestServer(t)
+
+	require.NoError(t, startClip(t.Context(), testClip(clipPCM)))
+	started := players.started()
+	require.Len(t, started, 2)
+	assert.Equal(t, turnTaker.path, started[0].Path)
+	require.Equal(t, afplayBinPath, started[1].Path)
+	assert.NotNil(t, started[1].Lock, "afplay takes no turns, so it needs the lock")
+
+	ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+	defer cancel()
+	result := callVoiceTTS(ctx, turnTaker, VoiceTTSParams{Text: "next"})
+	assert.Equal(t, "Request cancelled", extractTextFromMCPResult(result))
+	assert.Len(t, players.started(), 2, "Voice must wait until fallback playback exits")
+
+	stopPlayback(stop)
+	requireSpeechLockFree(t, path)
+}
+
+func TestVoiceReceivesTheClip(t *testing.T) {
+	useStandInPlayers(t, []string{"echo-stdin"})
+
+	_, err := startClipInTurn(turnTaker.path, testClip(clipMP3), nil)
+	require.ErrorContains(t, err, "heard: audio bytes")
+}
+
+func TestStartClipTakesATurnWithVoice(t *testing.T) {
+	path := useTurnPlayer(t)
+	useAdmissionTimeout(t, 100*time.Millisecond)
+	players := useStandInPlayers(t, []string{"hang"}, []string{"ok"})
+	cancel := useTestServer(t)
+	other := holdSpeechLock(t, path, "say_tts")
+	err := startClip(t.Context(), testClip(clipMP3))
+	require.ErrorContains(t, err, "recorded holder: say_tts")
+	require.ErrorContains(t, err, "speech is busy")
+	require.Empty(t, players.started(), "contention must not start Voice or afplay")
+	other.Release()
+
+	require.NoError(t, startClip(t.Context(), testClip(clipMP3)))
+	require.Len(t, players.started(), 1)
+	spec := players.started()[0]
+	assert.Equal(t, "/test/bin/voice-say", spec.Path)
+	assert.Equal(t, []string{"--quiet", "--wait", "--volume", volumeArg(), "--play", "-"}, spec.Args)
+	assert.NotNil(t, spec.Lock)
+	assert.True(t, speechLockHeld(path), "other servers must wait for Voice")
+	assert.True(t, spec.SelfTimed)
+	// A server that exits must not take the clip away before it is read.
+	audio, ok := spec.Stdin.(*os.File)
+	require.True(t, ok, "anything but a file is copied by the server while it lives")
+	_, err = os.Stat(audio.Name())
+	assert.True(t, os.IsNotExist(err), "nobody is left to delete a named file")
+
+	// Concurrent speech was asked for, so it must not wait for a turn.
+	sequentialTTS = false
+	require.NoError(t, startClip(context.Background(), testClip(clipMP3)))
+	assert.Equal(t, afplayBinPath, players.started()[1].Path)
+	stopPlayback(cancel)
+	requireSpeechLockFree(t, path)
+}
+
+func TestBackgroundVoiceWaitsForDetachedGUIClip(t *testing.T) {
+	fakeSessionMode(t, sessionRoutable, "Background")
+	fakeGUIJobs(t, nil, nil, nil)
+	useTestSpeechLock(t)
+	useAdmissionTimeout(t, 100*time.Millisecond)
+	useTestServer(t)
+	players := useStandInPlayers(t, []string{"ok"})
+	finished := make(chan struct{})
+	waitGUIJobFn = func(ctx context.Context, _ guiJobHandle) error {
+		select {
+		case <-finished:
+			return nil
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+
+	ctx := t.Context()
+	require.NoError(t, playAIFF(ctx, "hello", []byte("aiff bytes")))
+	input := VoiceTTSParams{Text: "next"}
+	result := callVoiceTTS(ctx, turnTaker, input)
+	assert.True(t, result.IsError)
+	assert.Contains(t, extractTextFromMCPResult(result), "speech is busy")
+	assert.Empty(t, players.started())
+
+	close(finished)
+	playbackWG.Wait()
+	require.False(t, callVoiceTTS(ctx, turnTaker, input).IsError)
+	require.Len(t, players.started(), 1)
+	assert.NotNil(t, players.started()[0].Lock)
+}
+
+func TestTurnAdmissionBeforeStartingAnotherPlayer(t *testing.T) {
+	useTestServer(t)
+	useTurnPlayer(t)
+	players := useStandInPlayers(t, []string{"hang"}, []string{"ok"})
+	require.NoError(t, startClip(t.Context(), testClip(clipMP3)))
+
+	ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+	defer cancel()
+	err := startClip(ctx, testClip(clipPCM))
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	ctx, cancelVoice := context.WithTimeout(t.Context(), 100*time.Millisecond)
+	defer cancelVoice()
+	result := callVoiceTTS(ctx, turnTaker, VoiceTTSParams{Text: "next"})
+	assert.Equal(t, "Request cancelled", extractTextFromMCPResult(result))
+	require.Len(t, players.started(), 1, "cancelled waiters must not launch Voice or afplay")
+
+	useAdmissionTimeout(t, 50*time.Millisecond)
+	err = startClip(t.Context(), testClip(clipPCM))
+	require.ErrorContains(t, err, "speech is busy")
+	require.ErrorContains(t, err, "50ms")
+	require.Len(t, players.started(), 1, "admission timeout must not launch afplay")
+}
+
+func TestVoiceTurnQueueRejectsOverflowAndHandsOff(t *testing.T) {
+	useTestServer(t)
+	useTurnPlayer(t)
+	useShortVoiceAnswerWait(t)
+	players := useStandInPlayers(t, []string{"sleep", "1s"}, []string{"ok"})
+
+	require.NoError(t, startClip(t.Context(), testClip(clipMP3)))
+	input := VoiceTTSParams{Text: "next"}
+	next := callVoiceTTS(t.Context(), turnTaker, input)
+	require.False(t, next.IsError)
+	require.Contains(t, extractTextFromMCPResult(next), "still waiting for its turn")
+	require.Len(t, players.started(), 1)
+
+	for range 10 {
+		err := startClip(t.Context(), testClip(clipPCM))
+		require.ErrorContains(t, err, "speech is busy")
+	}
+	overflow := callVoiceTTS(t.Context(), turnTaker, input)
+	require.True(t, overflow.IsError)
+	require.Contains(t, extractTextFromMCPResult(overflow), "speech is busy")
+	require.Len(t, players.started(), 1)
+
+	playbackWG.Wait()
+	require.Len(t, players.started(), 2)
+	assert.Equal(t, "voice_tts", players.started()[1].Label)
+	require.NoError(t, startClip(t.Context(), testClip(clipMP3)))
+	require.Len(t, players.started(), 3)
+}
+
+func TestServerStopCancelsPendingVoiceTurn(t *testing.T) {
+	useTurnPlayer(t)
+	players := useStandInPlayers(t, []string{"hang"})
+	cancel := useTestServer(t)
+	useShortVoiceAnswerWait(t)
+
+	require.NoError(t, startClip(t.Context(), testClip(clipMP3)))
+	result := callVoiceTTS(t.Context(), turnTaker, VoiceTTSParams{Text: "next"})
+	require.False(t, result.IsError)
+	require.Contains(t, extractTextFromMCPResult(result), "still waiting for its turn")
+
+	stopPlayback(cancel)
+	playbackWG.Wait()
+	require.Len(t, players.started(), 1, "shutdown must not start the pending child")
+}

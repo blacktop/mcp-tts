@@ -98,8 +98,8 @@ func speechBusyError(holder speechlock.Holder, known bool) error {
 }
 
 // detachPlayback follows a started player to its end in the background, so a
-// cancelled or timed-out tool request cannot cut speech short. The player's own
-// budget bounds how long that can take. cleanup runs once the player is gone.
+// cancelled or timed-out tool request cannot cut speech short. Cleanup runs
+// when supervision ends.
 func detachPlayback(label string, proc *playback.Proc, cleanup func()) {
 	playbackWG.Go(func() {
 		defer cleanup()
@@ -120,8 +120,7 @@ func detachPlayback(label string, proc *playback.Proc, cleanup func()) {
 }
 
 // drainPlayback waits for speech already under way when the server shuts down.
-// Every playback is bounded by its own budget; the limit here is the backstop
-// that guarantees the server exits. It then cancels whatever is left.
+// Keep shutdown bounded even when Voice is still waiting for a turn.
 func drainPlayback(cancel context.CancelFunc) {
 	if waitGroupWithin(&playbackWG, playback.HardCap+drainSlack) {
 		return

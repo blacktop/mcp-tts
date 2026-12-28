@@ -22,11 +22,9 @@ THE SOFTWARE.
 package cmd
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
-	"os/exec"
 	"runtime"
 	"strings"
 	"sync"
@@ -39,19 +37,13 @@ import (
 	"github.com/blacktop/mcp-tts/internal/speechlock"
 )
 
-const voiceSayBinary = "voice-say"
-
-// voiceSayHelpTimeout bounds the one-time check for voice-say's --volume option.
-const voiceSayHelpTimeout = 5 * time.Second
-
 var (
-	voiceSayLookPath = exec.LookPath
-	voiceSayRunner   = runVoiceSayCommand
-	// voiceSayHelp returns what voice-say prints for --help. A variable so tests
-	// can stand in for the binary.
-	voiceSayHelp = func(ctx context.Context, path string) ([]byte, error) {
-		return exec.CommandContext(ctx, path, "--help").CombinedOutput()
-	}
+	voiceSayRunner = runVoiceSayCommand
+	// voiceAnswerWait is how long a voice_tts call waits for speech that takes
+	// turns. Such speech may first wait for a dictation of any length, and
+	// Codex gives up on a tool after 60 seconds. A variable so tests can
+	// shorten it.
+	voiceAnswerWait = 45 * time.Second
 	// voiceTTSSupported is false on Windows. voice-say runs MLX models and
 	// exists only for macOS, and on Windows speech is serialized by the hidden
 	// player, which a voice-say child would bypass.
@@ -103,11 +95,8 @@ func buildVoiceTTSSchema() json.RawMessage {
 }
 
 func registerVoiceTTSTool(server *mcp.Server) {
-	if !voiceTTSSupported {
-		return
-	}
-	binaryPath, err := voiceSayLookPath(voiceSayBinary)
-	if err != nil || binaryPath == "" {
+	binaryPath := voiceSayPath()
+	if binaryPath == "" {
 		return
 	}
 
@@ -115,79 +104,155 @@ func registerVoiceTTSTool(server *mcp.Server) {
 		Name:  "voice_tts",
 		Title: "Voice Local TTS",
 		Description: "Speaks with local Qwen3-TTS models through MLX and requires no API key. " +
-			"Model startup takes several seconds, so prefer it for summaries and announcements rather than time-critical alerts. " +
+			"Prefer it over say_tts. Model startup takes several seconds. " +
 			"Playback is direct; server audio-file saving is unavailable.",
 		InputSchema: buildVoiceTTSSchema(),
 		Annotations: speechAnnotations("Voice Local Text-to-Speech", false),
 	}
 
 	// Checked on first use rather than at startup, since voice_tts may never run.
-	acceptsVolume := sync.OnceValue(func() bool { return voiceSayAcceptsVolume(binaryPath) })
+	installed := sync.OnceValue(func() voiceSay { return inspectVoiceSay(binaryPath) })
 	mcp.AddTool(server, tool, func(
 		ctx context.Context,
 		_ *mcp.CallToolRequest,
 		input VoiceTTSParams,
 	) (*mcp.CallToolResult, any, error) {
-		return callVoiceTTS(ctx, binaryPath, acceptsVolume(), input), nil, nil
+		return callVoiceTTS(ctx, installed(), input), nil, nil
 	})
 }
 
-// voiceSayAcceptsVolume reports whether the voice-say at path has a --volume
-// option. Older releases reject the option, so they get none and play at full
-// level.
-func voiceSayAcceptsVolume(path string) bool {
-	ctx, cancel := context.WithTimeout(context.Background(), voiceSayHelpTimeout)
-	defer cancel()
-	help, err := voiceSayHelp(ctx, path)
-	if err != nil {
-		log.Warn("Could not read voice-say --help; voice_tts plays at full volume", "path", path, "error", err)
-		return false
-	}
-	if !bytes.Contains(help, []byte("--volume")) {
-		log.Info("voice-say has no --volume option; voice_tts plays at full volume", "path", path)
-		return false
-	}
-	return true
-}
-
-func callVoiceTTS(ctx context.Context, binaryPath string, acceptsVolume bool, input VoiceTTSParams) *mcp.CallToolResult {
-	select {
-	case <-ctx.Done():
+func callVoiceTTS(ctx context.Context, player voiceSay, input VoiceTTSParams) *mcp.CallToolResult {
+	if ctx.Err() != nil {
 		return textResult("Request cancelled")
-	default:
 	}
 
 	args, err := voiceSayArgs(input)
 	if err != nil {
 		return errorResult(fmt.Sprintf("Error: %v", err))
 	}
-	if acceptsVolume {
+	if player.acceptsVolume {
 		args = append(args, "--volume", volumeArg())
 	}
 	if !shouldPlay() {
 		return errorResult("Error: voice_tts cannot run with --no-play because voice-say does not expose audio-file output")
 	}
 
+	log.Debug("Voice TTS tool called", "path", player.path, "args", args)
+	if player.takesTurns && useVoiceTurns() {
+		return speakInTurn(ctx, player.path, args, input.Text)
+	}
 	lock, err := acquireSpeechLock(ctx, "voice_tts")
 	if err != nil {
-		if ctx.Err() != nil {
-			return textResult("Request cancelled")
-		}
-		return errorResult(fmt.Sprintf("Error: %v", err))
+		return voiceFailure(ctx, err.Error())
 	}
 	defer lock.Release()
 	stopSpeaking := beginRexSpeaking(ctx)
 	defer stopSpeaking()
 
-	log.Debug("Voice TTS tool called", "path", binaryPath, "args", args)
-	if err := voiceSayRunner(ctx, binaryPath, args, input.Text, lock); err != nil {
-		if ctx.Err() != nil {
-			return textResult("Request cancelled")
-		}
-		return errorResult(fmt.Sprintf("Error: voice-say failed: %v", err))
-	}
+	return voiceResult(ctx, input.Text, voiceSayRunner(ctx, player.path, args, input.Text, lock))
+}
 
-	return textResult(formatSaveResult(input.Text, "", true))
+func voiceFailure(ctx context.Context, message string) *mcp.CallToolResult {
+	if ctx.Err() != nil {
+		return textResult("Request cancelled")
+	}
+	return errorResult("Error: " + message)
+}
+
+// A request queued behind a local player can answer while it waits. Otherwise
+// resolve cross-server contention before the reply timer can report success.
+func reserveVoiceSpeech(ctx context.Context) (*speechlock.Lock, error) {
+	if !voiceTurns.next.TryLock() {
+		return nil, errTurnBusy
+	}
+	if voiceTurns.previous != nil {
+		select {
+		case <-voiceTurns.previous:
+		default:
+			return nil, nil
+		}
+	}
+	lock, err := acquireSpeechLock(ctx, "voice_tts")
+	if err != nil {
+		voiceTurns.next.Unlock()
+	}
+	return lock, err
+}
+
+// Once the call answers, the supervisor continues independently of ctx.
+func speakInTurn(ctx context.Context, path string, args []string, text string) *mcp.CallToolResult {
+	answerAt := time.Now().Add(voiceAnswerWait)
+	lock, err := reserveVoiceSpeech(ctx)
+	if err != nil {
+		return voiceFailure(ctx, err.Error())
+	}
+	speech, stop := context.WithCancel(serverCtx)
+	ended := make(chan error, 1)
+	playbackWG.Go(func() {
+		defer stop()
+		err := runVoiceTurn(speech, path, args, text, lock)
+		if err != nil && speech.Err() == nil {
+			log.Warn("voice-say failed", "error", err)
+		}
+		ended <- err
+	})
+	timer := time.NewTimer(time.Until(answerAt))
+	defer timer.Stop()
+	select {
+	case err := <-ended:
+		return voiceResult(ctx, text, err)
+	case <-ctx.Done():
+		stop()
+		if err := <-ended; err != nil {
+			log.Debug("voice-say ended during cancellation", "error", err)
+		}
+		return textResult("Request cancelled")
+	case <-timer.C:
+		return pendingVoiceResult(text)
+	}
+}
+
+func pendingVoiceResult(text string) *mcp.CallToolResult {
+	if suppressSpeakingOutput {
+		return textResult("Speech pending")
+	}
+	return textResult("Speaking: " + text + " (still waiting for its turn or being spoken)")
+}
+
+func runVoiceTurn(
+	ctx context.Context, path string, args []string, text string, lock *speechlock.Lock,
+) error {
+	proc, err := voiceTurns.startReserved(ctx, func() (*playback.Proc, error) {
+		if lock == nil {
+			var err error
+			lock, err = acquireSpeechLock(ctx, "voice_tts")
+			if err != nil {
+				return nil, err
+			}
+		}
+		return startPlayback(playback.Spec{
+			Label:     "voice_tts",
+			Path:      path,
+			Args:      args,
+			Stdin:     strings.NewReader(text),
+			Lock:      lock,
+			SelfTimed: true,
+		})
+	})
+	defer lock.Release()
+	if err != nil {
+		return err
+	}
+	stopSpeaking := beginRexSpeaking(ctx)
+	defer stopSpeaking()
+	return proc.Wait(ctx)
+}
+
+func voiceResult(ctx context.Context, text string, err error) *mcp.CallToolResult {
+	if err != nil {
+		return voiceFailure(ctx, "voice-say failed: "+err.Error())
+	}
+	return textResult(formatSaveResult(text, "", true))
 }
 
 func voiceSayArgs(input VoiceTTSParams) ([]string, error) {
@@ -224,10 +289,11 @@ func voiceSayArgs(input VoiceTTSParams) ([]string, error) {
 	return args, nil
 }
 
-// runVoiceSayCommand runs voice-say to completion under the speech lock and
-// returns its failure, with what it printed. The request context ends it: a
-// cancelled voice_tts call stops speaking.
-func runVoiceSayCommand(ctx context.Context, binaryPath string, args []string, text string, lock *speechlock.Lock) error {
+// runVoiceSayCommand runs voice-say under the normal model startup and
+// playback budget, including when concurrent speech disables the lock.
+func runVoiceSayCommand(
+	ctx context.Context, binaryPath string, args []string, text string, lock *speechlock.Lock,
+) error {
 	proc, err := startPlayback(playback.Spec{
 		Label:    "voice_tts",
 		Path:     binaryPath,

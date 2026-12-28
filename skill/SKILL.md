@@ -108,13 +108,13 @@ Transform text for speech:
 
 Use only tools present in the current MCP tool catalog. Do not probe `PATH`, credentials, environment variables, or shell startup files.
 
-- **Balanced local default:** when both `say_tts` and `voice_tts` are exposed, alternate successful announcements within the session so each is used roughly equally. Start with the first local provider in the configured order and keep the rotation session-local.
-- **Urgent intervention:** `say_tts` may go first because it starts quickly. Prefer `voice_tts` for the next eligible announcement to restore the balance.
+- **Local default:** use `voice_tts` for every announcement when it is exposed; it is exposed only where Voice is installed. Otherwise, or when `voice_tts` returns an error, use `say_tts`.
+- **Never run `say`, `afplay` or `voice-say` in a shell** to make an announcement. The MCP tools wait while the user dictates; a shell command talks into their microphone.
 - **Single local tool:** when only one local tool is exposed, use it directly. Do not call the interactive `tts` dispatcher or try cloud providers speculatively.
 - **Cloud providers:** use only the one provider explicitly selected by the user or an existing user-created configuration, and never for sensitive material. Do not fan out across cloud providers.
 - **Cloud failure:** on quota, token, authentication, or configuration failure, disable automatic cloud TTS for the rest of the session and use a local tool if available; otherwise remain text-only. A later explicit user request may select one cloud provider again.
 
-Do not ask the user to choose a provider merely because several tools are exposed—the privacy-preserving, zero-API-token balanced local behavior is the default. Ask once only when the user requests a cloud voice without naming a provider, or when no local tool is available, at least one cloud tool is exposed, and spoken output is still desired. When the user states a provider preference or priority order, update the project configuration while preserving unrelated fields. Keep an explicitly one-off request session-local.
+Do not ask the user to choose a provider merely because several tools are exposed—the privacy-preserving, zero-API-token local behavior is the default. Ask once only when the user requests a cloud voice without naming a provider, or when no local tool is available, at least one cloud tool is exposed, and spoken output is still desired. When the user states a provider preference or priority order, update the project configuration while preserving unrelated fields. Keep an explicitly one-off request session-local.
 
 Treat the live MCP input schema as authoritative. Read [references/providers.md](references/providers.md) before selecting non-default parameters, applying fallback behavior, or honoring an existing provider configuration.
 
@@ -137,7 +137,7 @@ Codex filters the environment of stdio MCP servers. Its mcp-tts entry must inclu
 1. Classify the event as silent, notify, or intervene.
 2. Write the required user-facing status, result, or question in the normal channel.
 3. Create a 20–50 word speech-safe digest with the source label.
-4. Select the next available local tool using the configured preference or balanced rotation; use cloud only by explicit prior choice.
+4. Select `voice_tts`, or the configured preference; use cloud only by explicit prior choice.
 5. Attempt speech within the bounded fallback policy, then continue or stop according to the main task—not according to TTS success.
 
 ## Examples

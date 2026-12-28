@@ -194,3 +194,13 @@ func TestBoundedBufferKeepsOnlyItsLimit(t *testing.T) {
 		t.Fatalf("buffer = %q, want %q", got, "abcde")
 	}
 }
+
+func TestSelfTimedPlayerMayWaitPastAnHour(t *testing.T) {
+	spec := helperSpec("sleep", "100")
+	spec.SelfTimed = true
+	proc := mustStart(t, spec)
+	proc.started = time.Now().Add(-65 * time.Minute)
+	if err := proc.Wait(t.Context()); err != nil {
+		t.Fatalf("waiting for a turn consumed the playback budget: %v", err)
+	}
+}

@@ -29,8 +29,7 @@ func serve(server *mcp.Server, cancel context.CancelFunc) error {
 		err := server.Run(serverCtx, &mcp.StdioTransport{})
 		inputEnded.Store(true)
 		// Transport closed (one-shot pipe or client disconnect): let detached
-		// playback finish so audio isn't cut off. Each playback is bounded by
-		// its own budget, so this wait ends.
+		// playback finish within the server's shutdown allowance.
 		log.Debug("Transport closed; waiting for in-flight playback")
 		drainPlayback(cancel)
 		served <- err

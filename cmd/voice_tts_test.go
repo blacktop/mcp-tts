@@ -14,6 +14,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/blacktop/mcp-tts/internal/playback"
 	"github.com/blacktop/mcp-tts/internal/speechlock"
 )
 
@@ -98,20 +99,22 @@ func useVoiceSayHelp(t *testing.T, help string, err error) {
 	t.Cleanup(func() { voiceSayHelp = original })
 }
 
-func TestVoiceSayAcceptsVolume(t *testing.T) {
+func TestInspectVoiceSay(t *testing.T) {
 	for _, tc := range []struct {
 		name string
 		help string
 		err  error
-		want bool
+		want voiceSay
 	}{
-		{name: "has --volume", help: "  --speed <speed>\n  --volume <volume>\n", want: true},
+		{name: "current", help: "  --play <path>\n  --volume <volume>\n", want: voiceSay{acceptsVolume: true, takesTurns: true}},
+		{name: "before turns", help: "  --speed <speed>\n  --volume <volume>\n", want: voiceSay{acceptsVolume: true}},
 		{name: "older release", help: "  --speed <speed>\n  --seed <seed>\n"},
 		{name: "help fails", err: errors.New("exit status 64")},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			useVoiceSayHelp(t, tc.help, tc.err)
-			assert.Equal(t, tc.want, voiceSayAcceptsVolume("/test/bin/voice-say"))
+			tc.want.path = "/test/bin/voice-say"
+			assert.Equal(t, tc.want, inspectVoiceSay(tc.want.path))
 		})
 	}
 }
@@ -285,7 +288,7 @@ func TestCallVoiceTTSCommandFailure(t *testing.T) {
 		return errors.New("model failed to load")
 	}
 
-	result := callVoiceTTS(context.Background(), "/test/bin/voice-say", false, VoiceTTSParams{Text: "hello"})
+	result := callVoiceTTS(context.Background(), voiceSay{path: "/test/bin/voice-say"}, VoiceTTSParams{Text: "hello"})
 	require.NotNil(t, result)
 	assert.True(t, result.IsError)
 	assert.Contains(t, extractTextFromMCPResult(result), "voice-say failed: model failed to load")
@@ -304,7 +307,7 @@ func TestCallVoiceTTSReportsBusySpeechLock(t *testing.T) {
 		return nil
 	}
 
-	result := callVoiceTTS(context.Background(), "/test/bin/voice-say", false, VoiceTTSParams{Text: "hello"})
+	result := callVoiceTTS(context.Background(), voiceSay{path: "/test/bin/voice-say"}, VoiceTTSParams{Text: "hello"})
 	require.NotNil(t, result)
 	assert.True(t, result.IsError)
 	assert.Contains(t, extractTextFromMCPResult(result), "speech is busy")
@@ -330,7 +333,7 @@ func TestCallVoiceTTSRejectsNoPlay(t *testing.T) {
 	outputDir = t.TempDir()
 	noPlay = true
 
-	result := callVoiceTTS(context.Background(), "/test/bin/voice-say", false, VoiceTTSParams{Text: "hello"})
+	result := callVoiceTTS(context.Background(), voiceSay{path: "/test/bin/voice-say"}, VoiceTTSParams{Text: "hello"})
 	require.NotNil(t, result)
 	assert.True(t, result.IsError)
 	assert.Contains(t, extractTextFromMCPResult(result), "voice_tts cannot run with --no-play")
@@ -394,4 +397,124 @@ func toolNames(tools []*mcp.Tool) []string {
 		names = append(names, tool.Name)
 	}
 	return names
+}
+
+// turnTaker is a voice-say that waits for its own turn.
+var turnTaker = voiceSay{path: "/test/bin/voice-say", acceptsVolume: true, takesTurns: true}
+
+func useTurnPlayer(t *testing.T) string {
+	t.Helper()
+	skipWithoutVoiceSay(t)
+	fakeSessionMode(t, sessionAqua, "Aqua")
+	original := turnPlayer
+	turnPlayer = func() string { return turnTaker.path }
+	t.Cleanup(func() { turnPlayer = original })
+	return useTestSpeechLock(t)
+}
+
+func useShortVoiceAnswerWait(t *testing.T) {
+	t.Helper()
+	original := voiceAnswerWait
+	voiceAnswerWait = 50 * time.Millisecond
+	t.Cleanup(func() { voiceAnswerWait = original })
+}
+
+func TestVoiceTTSInTurnSharesSpeechLock(t *testing.T) {
+	path := useTurnPlayer(t)
+	useTestServer(t)
+	players := useStandInPlayers(t, []string{"ok"})
+	input := VoiceTTSParams{Text: "hello"}
+
+	t.Run("lock timeout wins over pending reply", func(t *testing.T) {
+		useShortVoiceAnswerWait(t)
+		useAdmissionTimeout(t, voiceAnswerWait)
+		holdSpeechLock(t, path, "openai_tts")
+		busy := callVoiceTTS(t.Context(), turnTaker, input)
+		message := extractTextFromMCPResult(busy)
+		require.True(t, busy.IsError, message)
+		require.Contains(t, message, "speech is busy")
+		require.Contains(t, message, "recorded holder: openai_tts")
+		require.Empty(t, players.started())
+	})
+
+	result := callVoiceTTS(t.Context(), turnTaker, input)
+	assert.False(t, result.IsError)
+	require.Len(t, players.started(), 1)
+	spec := players.started()[0]
+	assert.NotNil(t, spec.Lock)
+	assert.True(t, spec.SelfTimed, "waiting must not use up the time for speaking")
+	requireSpeechLockFree(t, path)
+}
+
+func TestVoiceTTSInTurnReportsFailure(t *testing.T) {
+	useTurnPlayer(t)
+	useTestServer(t)
+	useStandInPlayers(t, []string{"echo-stdin"})
+
+	result := callVoiceTTS(context.Background(), turnTaker, VoiceTTSParams{Text: "hello"})
+	assert.True(t, result.IsError)
+	assert.Contains(t, extractTextFromMCPResult(result), "heard: hello")
+}
+
+func TestVoiceTTSAnswersWhileALongDictationHoldsIt(t *testing.T) {
+	path := useTurnPlayer(t)
+	useTestServer(t)
+	useShortVoiceAnswerWait(t)
+	original := suppressSpeakingOutput
+	suppressSpeakingOutput = true
+	t.Cleanup(func() { suppressSpeakingOutput = original })
+	useStandInPlayers(t, []string{"hang"})
+	start := startPlayback
+	started := make(chan *playback.Proc, 1)
+	startPlayback = func(spec playback.Spec) (*playback.Proc, error) {
+		proc, err := start(spec)
+		started <- proc
+		return proc, err
+	}
+
+	request, cancel := context.WithCancel(context.Background())
+	result := callVoiceTTS(request, turnTaker, VoiceTTSParams{Text: "hello"})
+	cancel()
+	require.False(t, result.IsError)
+	require.Equal(t, "Speech pending", extractTextFromMCPResult(result))
+	select {
+	case proc := <-started:
+		require.NotNil(t, proc)
+		assert.True(t, speechLockHeld(path), "answering must not unlock a running player")
+		select {
+		case <-proc.Done():
+			t.Fatal("cancelling an answered request stopped its child")
+		case <-time.After(150 * time.Millisecond):
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("voice-say never started")
+	}
+}
+
+func TestCancellingVoiceTTSInTurnStopsIt(t *testing.T) {
+	useTurnPlayer(t)
+	useTestServer(t)
+	useStandInPlayers(t, []string{"hang"})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	time.AfterFunc(100*time.Millisecond, cancel)
+	started := time.Now()
+	result := callVoiceTTS(ctx, turnTaker, VoiceTTSParams{Text: "hello"})
+	assert.Equal(t, "Request cancelled", extractTextFromMCPResult(result))
+	assert.Less(t, time.Since(started), 10*time.Second)
+}
+
+func TestConcurrentVoiceUsesModelBudget(t *testing.T) {
+	skipWithoutVoiceSay(t)
+	useTestSpeechLock(t)
+	sequentialTTS = false
+	players := useStandInPlayers(t, []string{"ok"})
+	input := VoiceTTSParams{Text: "hello"}
+	result := callVoiceTTS(t.Context(), turnTaker, input)
+	require.False(t, result.IsError)
+	require.Len(t, players.started(), 1)
+	spec := players.started()[0]
+	assert.False(t, spec.SelfTimed)
+	assert.Equal(t, playback.BudgetForVoice(len(input.Text)), spec.Budget)
+	assert.Nil(t, spec.Lock)
 }

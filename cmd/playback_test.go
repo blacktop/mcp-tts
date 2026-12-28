@@ -37,6 +37,7 @@ func TestMain(m *testing.M) {
 	if len(os.Args) > 2 && os.Args[1] == standInArg {
 		os.Exit(runStandIn(os.Args[2], os.Args[3:]))
 	}
+	turnPlayer = func() string { return "" }
 	os.Exit(m.Run())
 }
 
@@ -118,6 +119,14 @@ func useAdmissionTimeout(t *testing.T, d time.Duration) {
 	original := admissionTimeout
 	admissionTimeout = d
 	t.Cleanup(func() { admissionTimeout = original })
+}
+
+// fakeSessionMode pins sessionModeFn for the duration of the test.
+func fakeSessionMode(t *testing.T, mode sessionMode, name string) {
+	t.Helper()
+	prev := sessionModeFn
+	sessionModeFn = func() (sessionMode, string) { return mode, name }
+	t.Cleanup(func() { sessionModeFn = prev })
 }
 
 // useTestServer points serverCtx at a fresh context and waits for detached

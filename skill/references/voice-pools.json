@@ -1,6 +1,6 @@
 {
   "voice": {
-    "note": "voice_tts is available only when registered by the MCP server. It runs locally without an API key but takes several seconds to load, so prefer it for plans and summaries rather than urgent intervention alerts. Use tier small for routine announcements. The voice and describe parameters conflict.",
+    "note": "voice_tts is available only when registered by the MCP server. It runs locally without an API key but takes several seconds to load, so post the text before speaking. Use tier small for routine announcements. The voice and describe parameters conflict.",
     "planning": [
       { "voice": "Ryan", "description": "steady and organized", "style": "calm, clear, and forward-looking" },
       { "voice": "Aiden", "description": "warm and collaborative", "style": "measured and concise" }

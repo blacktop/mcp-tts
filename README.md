@@ -103,12 +103,33 @@ For Codex, append `"REX_SESSION"`, `"REX_BLOCK"`, and `"REX_SERVER"` to the exis
 
 ### Sequential vs Concurrent TTS
 
-By default, the TTS server enforces sequential speech operations - only one TTS request can play audio at a time. This prevents multiple agents from speaking simultaneously and creating an unintelligible cacophony. Subsequent requests wait their turn until the current speech completes.
+By default, mcp-tts serializes speech so agents take turns.
 
-**Multi-Instance Protection**: Every mcp-tts process of a user shares one speech lock, a kernel file lock on `speech.lock` in the `mcp-tts` folder of the user cache directory (`~/Library/Caches` on macOS, `%LocalAppData%` on Windows). The kernel releases it when its last holder exits, including a player that outlives its server.
+In a macOS GUI (Aqua) session, sequential speech uses Voice when `voice-say --help` lists
+`--play`. Voice coordinates speech with dictation. Speech waits while you dictate, and a
+recorded clip interrupted by dictation starts again from the beginning. Voice handles playback
+timing because only it knows when a turn starts or restarts.
 
-- A request waits up to 45 seconds for its turn. After that the tool returns a "speech is busy" error instead of waiting forever. The error names the lock's recorded holder; that record says who held the lock, not why speech was delayed. Turns are not handed out in arrival order.
-- Each utterance plays in its own child process (`afplay` or `voice-say` on macOS, with `say` rendering `say_tts` audio for `afplay`; a hidden `mcp-tts play` process on Windows) with a time budget based on the audio's length, capped at 15 minutes. A player that overruns its budget is terminated, then killed. If it still cannot be reaped within five seconds, the server reports failure and returns control; a surviving player retains the speech lock, so later requests time out instead of overlapping it. Such a player can require manual intervention.
+- Each server runs one turn-taking `voice-say` child at a time. One more request can wait to
+  start it. Further requests return "speech is busy" without starting another player.
+- A recorded clip waits up to 45 seconds for its local turn and the shared lock. Once launched, it can
+  wait for dictation without a server deadline. If Voice fails at startup, the server tries
+  `afplay`. A busy queue never triggers that fallback.
+- A `voice_tts` call can answer while waiting or speaking. If Voice hangs, the turn stays
+  occupied until the process exits.
+
+**Speech lock.** Sequential playback uses the same lock in Aqua and Background sessions.
+Voice holds it while waiting for dictation and while speaking. If startup fails, `afplay`
+inherits the same lock. Every mcp-tts process of a user shares the kernel file lock on `speech.lock`
+in the `mcp-tts` folder of the user cache directory (`~/Library/Caches` on macOS,
+`%LocalAppData%` on Windows). The kernel releases it when its last holder exits.
+
+- A request waits up to 45 seconds for the lock. A "speech is busy" error names the recorded
+  holder, which may be stale. The lock does not guarantee arrival order.
+- Server-timed players have a playback budget based on audio duration or text length, capped
+  at 15 minutes. An overrun triggers termination followed by a kill if needed. If the player
+  still cannot be reaped within five seconds, the server reports failure. A surviving player
+  retains the speech lock and may require manual intervention.
 - If a server is killed while speaking, its player keeps the lock until it stops making sound (macOS) or is ended with the server (Windows), so the next speaker does not talk over it. On macOS this covers players the server starts directly. Speech routed through a GUI login session from a background session is not covered: a server killed mid-speech there can still be talked over.
 - On macOS, the server attempts a short stack sample of an overrunning player in `~/Library/Caches/mcp-tts/incidents/` (the newest ten are kept; they contain no speech text). Sampling is best effort and never delays termination.
 
@@ -130,7 +151,8 @@ mcp-tts --sequential-tts=false
 
 ### Suppressing "Speaking:" Output
 
-By default, TTS tools return a message like "Speaking: [text]" when speech completes. This can interfere with LLM responses. To suppress this output:
+By default, TTS tools echo the requested text in a message like "Speaking: [text]".
+Use either setting below to suppress the text.
 
 **Environment Variable:**
 ```bash
@@ -142,7 +164,8 @@ export MCP_TTS_SUPPRESS_SPEAKING_OUTPUT=true
 mcp-tts --suppress-speaking-output
 ```
 
-When enabled, tools return "Speech completed" instead of echoing the spoken text.
+With suppression enabled, `voice_tts` returns "Speech completed" on completion. If the
+45-second reply timer expires first, it reports "Speech pending" without echoing the text.
 
 ### Playback Volume
 
@@ -294,7 +317,10 @@ Codex runs the local tools without asking. It asks before each cloud tool, becau
 approval_mode = "approve"
 ```
 
-`voice_tts` answers only after it has finished speaking, and Codex cancels a tool after 60 seconds. For long text, raise the limit by adding one line to the table that `codex mcp add` wrote:
+With Voice turn-taking enabled, `voice_tts` answers within 45 seconds even if it is still
+waiting or speaking. Otherwise it waits for speech to finish, and Codex cancels a tool
+after 60 seconds. For long text in that case, add the timeout setting below to the table
+that `codex mcp add` wrote.
 
 ```toml
 [mcp_servers.say]
@@ -500,7 +526,7 @@ The skill should be selected after:
 - **Long operation changes state** - When a build, test, deployment, release, research, or monitoring phase completes or fails
 - **Human intervention needed** - When approval, authentication, manual action, or an exhausted retry budget blocks progress
 
-The skill defaults to local-only speech without probing credentials. When both are registered, it alternates `voice_tts` and `say_tts` roughly equally; urgent alerts may use fast `say_tts` first, with Voice preferred for the next eligible announcement. Both avoid cloud API quotas and keep spoken content on the Mac. A stated user preference overrides balancing and updates the project TTS configuration unless the request is explicitly one-off. Cloud TTS is used only after an explicit user choice or saved configuration. If that cloud provider hits a quota, token, authentication, or configuration failure, automatic cloud TTS is disabled for the session and the skill uses local speech—or remains text-only when no local tool is available. It never tries the other cloud providers automatically. For local `say` identity, leave `voice` unset to use the host System Voice unless the user intentionally selected an exact installed voice.
+The skill defaults to local-only speech without probing credentials. It uses `voice_tts` when Voice is installed, and `say_tts` when it is not or when `voice_tts` fails. Both avoid cloud API quotas and keep spoken content on the Mac. A stated user preference overrides this and updates the project TTS configuration unless the request is explicitly one-off. Cloud TTS is used only after an explicit user choice or saved configuration. If that cloud provider hits a quota, token, authentication, or configuration failure, automatic cloud TTS is disabled for the session and the skill uses local speech—or remains text-only when no local tool is available. It never tries the other cloud providers automatically. For local `say` identity, leave `voice` unset to use the host System Voice unless the user intentionally selected an exact installed voice.
 
 ## License
 

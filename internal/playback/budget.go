@@ -3,7 +3,7 @@ package playback
 import "time"
 
 const (
-	// HardCap is the longest any single playback may run.
+	// HardCap bounds playback timed by the server.
 	HardCap = 15 * time.Minute
 
 	knownSlack = 15 * time.Second

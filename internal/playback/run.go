@@ -64,6 +64,9 @@ type Spec struct {
 	Stdin io.Reader
 	// Budget is how long the player may run. Zero means HardCap.
 	Budget time.Duration
+	// SelfTimed delegates timing to a player that can distinguish waiting
+	// for a turn from playing. Cancellation still stops the process.
+	SelfTimed bool
 	// Lock is the speech lock guarding this playback. On Unix the player
 	// inherits it, so the lock stays held for as long as the player lives even
 	// if this process dies first. Ignored on Windows, where locks are not
@@ -149,6 +152,9 @@ func start(spec Spec, wantStdout bool) (*Proc, io.ReadCloser, error) {
 // PID returns the player's process ID.
 func (p *Proc) PID() int { return p.child.pid() }
 
+// Done closes when the child is reaped, even if Wait returned earlier.
+func (p *Proc) Done() <-chan struct{} { return p.done }
+
 // Wait blocks until the player exits. It stops the player when ctx is done or
 // when the budget, measured from the start of playback, runs out. Wait always
 // returns within a bounded time after either event.
@@ -160,8 +166,12 @@ func (p *Proc) Wait(ctx context.Context) error { return p.WaitOrLeave(ctx, nil) 
 // lock until then, with no budget to bound it. On Windows it ends together with
 // this process.
 func (p *Proc) WaitOrLeave(ctx context.Context, leave <-chan struct{}) error {
-	budget := time.NewTimer(time.Until(p.started.Add(p.spec.Budget)))
-	defer budget.Stop()
+	var deadline <-chan time.Time
+	if !p.spec.SelfTimed {
+		budget := time.NewTimer(time.Until(p.started.Add(p.spec.Budget)))
+		defer budget.Stop()
+		deadline = budget.C
+	}
 	select {
 	case <-p.done:
 		return p.exitError()
@@ -177,9 +187,12 @@ func (p *Proc) WaitOrLeave(ctx context.Context, leave <-chan struct{}) error {
 			return fmt.Errorf("%w; %s (pid %d) could not be killed", ctx.Err(), p.name(), p.PID())
 		}
 		return ctx.Err()
-	case <-budget.C:
+	case <-deadline:
 	}
+	return p.overrun()
+}
 
+func (p *Proc) overrun() error {
 	incident := Incident{
 		Label:   p.spec.Label,
 		Player:  p.spec.Path,

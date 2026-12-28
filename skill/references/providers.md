@@ -5,8 +5,8 @@ Read this file only when selecting non-default tool parameters, applying fallbac
 ## Selection policy
 
 1. Use tools already exposed by the connected `mcp-tts` server. Do not shell-probe binaries or credentials.
-2. Default to local-only speech. When both local tools are exposed, alternate successful announcements within the session so `voice_tts` and `say_tts` are used roughly equally. Start with the first local provider in configured order; do not persist rotation counters.
-3. Use `say_tts` immediately for time-sensitive intervention alerts when needed, then prefer `voice_tts` for the next eligible announcement to restore the balance.
+2. Default to local-only speech with `voice_tts` when it is exposed; it is exposed only where Voice is installed. Otherwise, or when `voice_tts` returns an error, use `say_tts`.
+3. Do not run `say`, `afplay` or `voice-say` in a shell instead. The MCP tools wait while the user dictates; a shell command does not.
 4. When only one local tool is exposed, use it directly instead of the interactive `tts` dispatcher.
 5. Use cloud speech only after an explicit user choice or an existing user-created configuration. Select exactly one cloud provider; never probe or chain Google, OpenAI, and ElevenLabs.
 6. If the selected cloud provider fails for quota, token, authentication, or configuration reasons, disable automatic cloud TTS for the rest of the session. Use one local fallback if available; otherwise remain text-only. A later explicit user request may select one cloud provider again.
@@ -19,10 +19,9 @@ No provider is guaranteed. Local audio can be unavailable in CI, containers, Lin
 
 When `say_tts` or `voice_tts` is available, use local speech without interrupting the user:
 
-- Both available with no saved preference: alternate successful announcements roughly 1:1, beginning with the first local provider in `provider_order`
-- Urgent issue or intervention: `say_tts` may run out of turn; choose `voice_tts` next to restore balance
+- Both available with no saved preference: use `voice_tts`, with `say_tts` as the fallback
 - Only one available: use that tool
-- Explicit preference: honor it instead of balancing; persist the requested priority unless the user says it is only for this call or session
+- Explicit preference: honor it instead; persist the requested priority unless the user says it is only for this call or session
 
 Ask for a provider choice only when:
 
@@ -37,7 +36,7 @@ When no local tool is available, list only exposed cloud providers and text-only
 
 > "No local speech tool is available. Stay text-only, or use one exposed cloud provider that consumes API quota?"
 
-Default the choice to local when available and text-only otherwise. If no speech tool is exposed, remain text-only without prompting. If the user names a specific provider, that is already an explicit choice and needs no extra prompt. If an existing configuration is ambiguous or names an unavailable provider, use the balanced local default or text-only mode and report the configuration issue non-blockingly instead of prompting. A preference such as “prefer Voice,” “prefer say,” or “use both equally” updates the project configuration while preserving unrelated fields. An explicitly one-off request changes only the current session.
+Default the choice to local when available and text-only otherwise. If no speech tool is exposed, remain text-only without prompting. If the user names a specific provider, that is already an explicit choice and needs no extra prompt. If an existing configuration is ambiguous or names an unavailable provider, use the local default or text-only mode and report the configuration issue non-blockingly instead of prompting. A preference such as “prefer Voice,” “prefer say,” or “use both equally” updates the project configuration while preserving unrelated fields. An explicitly one-off request changes only the current session.
 
 ## Local tools
 
@@ -67,7 +66,8 @@ Rules:
 - `describe` forces the larger VoiceDesign model.
 - Prefer `tier: small` for routine announcements.
 - Pass a short `style` instead of lengthening the spoken text.
-- Model startup costs several seconds. Do not use it for urgent approvals, terminal blockers, or time-critical alerts.
+- Model startup costs several seconds. Post the text first, then speak.
+- The call can answer while speech is still waiting for a dictation to end. That is success; do not repeat the announcement with another tool.
 - Playback is direct. It cannot satisfy no-play or audio-file-output requests.
 - If the tool is absent, fall back to `say_tts` without probing `PATH`.
 
@@ -92,7 +92,7 @@ When the user says speech is too loud or too quiet, explain the setting and offe
 
 The setting does not reach every voice:
 
-- `voice_tts` applies it only when the installed `voice-say` has a `--volume` option; older versions play at full level. If `voice_tts` sounds louder than `say_tts`, suggest updating Voice. Until then, offer a provider preference that puts `say_tts` first (`local_strategy: priority`), because the balanced default sends about half of all announcements through `voice_tts`.
+- `voice_tts` applies it only when the installed `voice-say` has a `--volume` option; older versions play at full level. If `voice_tts` sounds louder than `say_tts`, suggest updating Voice. Until then, offer a provider preference that puts `say_tts` first.
 - `say_tts` renders each clip to a file and plays it through the same player as the cloud tools, so every macOS voice, Siri voices included, drops by the same amount.
 - Audio saved with `--output-dir` stays at full level; only playback is scaled.
 
@@ -120,11 +120,11 @@ Recognized concepts:
 
 - `speaker`: short spoken project or agent label
 - `provider_order`: explicit order, normally `["voice_tts", "say_tts"]`
-- `local_strategy`: `balanced` (default) or `priority`
+- `local_strategy`: `priority` (default) or `balanced`, which alternates the local tools
 - `unavailable_providers`: providers the user has chosen to suppress
 - `voices`: optional per-message voice choices
 
-Accept legacy short names (`voice`, `say`, `google`, `openai`, `elevenlabs`) as aliases for their corresponding `_tts` tools. A missing `local_strategy` means `balanced`; `provider_order` chooses the first turn and breaks ties. Set `local_strategy` to `priority` when the user prefers one local provider, or to `balanced` when the user asks to use both equally. Message urgency may still move `say_tts` forward once. If a legacy configuration lists multiple cloud providers, select only the first eligible cloud provider; after any cloud failure, skip every remaining cloud entry for the rest of the session.
+Accept legacy short names (`voice`, `say`, `google`, `openai`, `elevenlabs`) as aliases for their corresponding `_tts` tools. A missing `local_strategy` means `priority`: use the first available local provider in `provider_order`. Set it to `balanced` only when the user asks to use both equally. If a legacy configuration lists multiple cloud providers, select only the first eligible cloud provider; after any cloud failure, skip every remaining cloud entry for the rest of the session.
 
 Example local-first configuration:
 
@@ -132,7 +132,7 @@ Example local-first configuration:
 {
   "speaker": "mcp-tts",
   "provider_order": ["voice_tts", "say_tts"],
-  "local_strategy": "balanced",
+  "local_strategy": "priority",
   "unavailable_providers": []
 }
 ```

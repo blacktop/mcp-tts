@@ -230,14 +230,6 @@ func TestStaleGUILabelsSkipsLivePID(t *testing.T) {
 	}
 }
 
-// fakeSessionMode pins sessionModeFn for the duration of the test.
-func fakeSessionMode(t *testing.T, mode sessionMode, name string) {
-	t.Helper()
-	prev := sessionModeFn
-	sessionModeFn = func() (sessionMode, string) { return mode, name }
-	t.Cleanup(func() { sessionModeFn = prev })
-}
-
 // fakeGUIJobs replaces the launchctl-touching seams so routing can be exercised
 // without a real GUI session. bootstrapErr (if non-nil) fails the synchronous
 // start; otherwise started records each program that was bootstrapped and the
